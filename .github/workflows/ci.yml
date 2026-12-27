@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run host unit tests (-Werror)
+        run: |
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -DVITASTREAM_HOST_ONLY -Iinclude \
+            tests/test_vitastream.c src/vstr_lz4.c src/vstr_vfs.c src/vstr_async.c src/vstr_cache.c \
+            -lpthread -lm -o test_vitastream
+          ./test_vitastream
+
+  vitasdk-build:
+    runs-on: ubuntu-latest
+    container:
+      image: vitasdk/vitasdk:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & install libVitaStream.a (ARMv7 Release)
+        run: |
+          cmake -S . -B build_vita \
+            -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_vita -j"$(nproc)"
+          cmake --install build_vita --prefix /tmp/stage
+          ! grep -rn "gc-sections" /tmp/stage/lib/cmake /tmp/stage/lib/pkgconfig

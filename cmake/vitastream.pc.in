@@ -1,0 +1,10 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${exec_prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: VitaStream
+Description: Clean-room MIT-licensed async VFS, LZ4 block codec, VPAK archives, and LRU streaming cache for PS Vita
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lVitaStream -lm
+Cflags: -I${includedir}

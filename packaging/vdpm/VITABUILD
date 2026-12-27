@@ -1,0 +1,26 @@
+pkgname=vitastream
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Clean-room MIT-licensed async VFS, LZ4 block codec, VPAK archives, and LRU streaming cache for PS Vita"
+arch=('vita')
+url="https://github.com/hypnomalice/VitaStream"
+license=('MIT')
+options=('staticlibs')
+source=("https://github.com/hypnomalice/VitaStream/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+
+build() {
+  cd "VitaStream-${pkgver}"
+  mkdir -p build && cd build
+  cmake .. \
+    -DCMAKE_TOOLCHAIN_FILE="${VITASDK}/share/vita.toolchain.cmake" \
+    -DCMAKE_INSTALL_PREFIX="${prefix}" \
+    -DCMAKE_BUILD_TYPE=Release
+  make -j"$(nproc)"
+}
+
+package() {
+  cd "VitaStream-${pkgver}/build"
+  make DESTDIR="${pkgdir}" install
+  install -Dm644 ../LICENSE "${pkgdir}${prefix}/share/licenses/${pkgname}/LICENSE"
+}
