@@ -7,7 +7,7 @@ url="https://github.com/hypnomalice/VitaStream"
 license=('MIT')
 options=('staticlibs')
 source=("https://github.com/hypnomalice/VitaStream/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+sha256sums=('5a94958a6811ab4268b0b826008e5b0bf21588981bb138d663ae59fed26f05d3')
 
 build() {
   cd "VitaStream-${pkgver}"
