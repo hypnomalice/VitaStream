@@ -3,6 +3,9 @@
 #define VSTR_INTERNAL_H
 
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <vitastream/vitastream.h>
 
 #if defined(__vita__) && !defined(VITASTREAM_HOST_ONLY)
 #include <psp2/kernel/threadmgr.h>
@@ -24,5 +27,9 @@ static inline void vstr_mtx_destroy(VstrMtx *m) { pthread_mutex_destroy(m); }
 static inline void vstr_mtx_lock(VstrMtx *m)    { pthread_mutex_lock(m); }
 static inline void vstr_mtx_unlock(VstrMtx *m)  { pthread_mutex_unlock(m); }
 #endif
+
+VstrResult vstr_vfs_read_all_scratch(const VstrVfs *vfs, const char *virtual_path,
+                                     void **out_data, size_t *out_size,
+                                     uint8_t **scratch_buf, size_t *scratch_cap);
 
 #endif /* VSTR_INTERNAL_H */

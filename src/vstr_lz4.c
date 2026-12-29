@@ -56,12 +56,60 @@ static const uint32_t kCrc32Lut[256] = {
     0xB3667A2Eu, 0xC4614AB8u, 0x5D681B02u, 0x2A6F2B94u, 0xB40BBE37u, 0xC30C8EA1u, 0x5A05DF1Bu, 0x2D02EF8Du
 };
 
+/* Thread-safe one-time Slicing-by-4 CRC-32 table (4x faster than byte-at-a-time) */
+static uint32_t g_crc32_slice[4][256];
+static volatile int g_crc32_slice_state = 0; /* 0 = uninit, 1 = building, 2 = ready */
+
+static void crc32_ensure_slice_tables(void) {
+    if (__atomic_load_n(&g_crc32_slice_state, __ATOMIC_ACQUIRE) == 2) return;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&g_crc32_slice_state, &expected, 1, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        for (uint32_t i = 0; i < 256u; ++i) {
+            uint32_t c = kCrc32Lut[i];
+            g_crc32_slice[0][i] = c;
+            c = kCrc32Lut[c & 0xFFu] ^ (c >> 8);
+            g_crc32_slice[1][i] = c;
+            c = kCrc32Lut[c & 0xFFu] ^ (c >> 8);
+            g_crc32_slice[2][i] = c;
+            c = kCrc32Lut[c & 0xFFu] ^ (c >> 8);
+            g_crc32_slice[3][i] = c;
+        }
+        __atomic_store_n(&g_crc32_slice_state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&g_crc32_slice_state, __ATOMIC_ACQUIRE) != 2) {}
+    }
+}
+
+static inline uint32_t rd_le32_u(const uint8_t *p) {
+#if (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || defined(__vita__) || defined(_WIN32)
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+#else
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+#endif
+}
+
 uint32_t vstr_crc32(const void *data, size_t len) {
     if (!data && len > 0u) return 0u;
     const uint8_t *p = (const uint8_t *)data;
     uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; i++) {
-        crc = kCrc32Lut[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
+    if (len >= 16u) {
+        crc32_ensure_slice_tables();
+        while (len >= 4u) {
+            uint32_t w = crc ^ rd_le32_u(p);
+            crc = g_crc32_slice[3][ w        & 0xFFu] ^
+                  g_crc32_slice[2][(w >>  8) & 0xFFu] ^
+                  g_crc32_slice[1][(w >> 16) & 0xFFu] ^
+                  g_crc32_slice[0][(w >> 24) & 0xFFu];
+            p   += 4u;
+            len -= 4u;
+        }
+    }
+    while (len > 0u) {
+        crc = kCrc32Lut[(crc ^ *p++) & 0xFFu] ^ (crc >> 8);
+        len--;
     }
     return ~crc;
 }
@@ -180,7 +228,19 @@ size_t vstr_lz4_compress(const void *src_void, size_t src_len, void *dst_void, s
     return op;
 }
 
-/* Clean-room strict bounds-checked LZ4 block decompressor. */
+static inline void vstr_copy8(uint8_t *dst, const uint8_t *src) {
+    memcpy(dst, src, 8u);
+}
+
+static inline void vstr_wild_copy8(uint8_t *dst, const uint8_t *src, const uint8_t *dst_end) {
+    do {
+        vstr_copy8(dst, src);
+        dst += 8u;
+        src += 8u;
+    } while (dst < dst_end);
+}
+
+/* Clean-room strict bounds-checked LZ4 block decompressor with inline 8B/16B wild-copy fast path. */
 size_t vstr_lz4_decompress(const void *src_void, size_t src_len, void *dst_void, size_t dst_cap) {
     if (!src_void || !dst_void || src_len == 0u) return 0u;
     const uint8_t *src = (const uint8_t *)src_void;
@@ -205,7 +265,12 @@ size_t vstr_lz4_decompress(const void *src_void, size_t src_len, void *dst_void,
 
         if (lit_len > src_len - ip || lit_len > dst_cap - op) return 0u;
         if (lit_len > 0u) {
-            memcpy(dst + op, src + ip, lit_len);
+            if (lit_len <= 16u && (src_len - ip) >= 16u && (dst_cap - op) >= 16u) {
+                vstr_copy8(dst + op, src + ip);
+                if (lit_len > 8u) vstr_copy8(dst + op + 8u, src + ip + 8u);
+            } else {
+                memcpy(dst + op, src + ip, lit_len);
+            }
             ip += lit_len;
             op += lit_len;
         }
@@ -235,17 +300,32 @@ size_t vstr_lz4_decompress(const void *src_void, size_t src_len, void *dst_void,
 
         if (mlen > dst_cap - op) return 0u;
         size_t mpos = op - offset;
-        if (offset >= mlen) {
+        if (offset >= 8u && (dst_cap - op) >= mlen + 8u) {
+            /* Fast inline 8-byte wild-copy (avoids libc memcpy call overhead on hot matches) */
+            vstr_wild_copy8(dst + op, dst + mpos, dst + op + mlen);
+            op += mlen;
+        } else if (offset >= mlen) {
             memcpy(dst + op, dst + mpos, mlen);
             op += mlen;
         } else if (offset == 1u) {
             memset(dst + op, dst[mpos], mlen);
             op += mlen;
         } else {
-            /* Overlapping RLE-style match copy */
-            for (size_t k = 0; k < mlen; k++) {
-                dst[op++] = dst[mpos++];
+            /* Fast overlap pattern expansion: seed `offset` bytes then double up to `mlen` */
+            size_t written = offset;
+            if (written > mlen) written = mlen;
+            memcpy(dst + op, dst + mpos, written);
+            while (written < mlen) {
+                size_t chunk = mlen - written;
+                if (chunk > written) chunk = written;
+                if (chunk <= 8u && (dst_cap - (op + written)) >= 8u && written >= 8u) {
+                    vstr_copy8(dst + op + written, dst + op);
+                } else {
+                    memcpy(dst + op + written, dst + op, chunk);
+                }
+                written += chunk;
             }
+            op += mlen;
         }
     }
 

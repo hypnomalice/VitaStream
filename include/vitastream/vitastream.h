@@ -73,6 +73,10 @@ VstrResult vstr_vfs_mount_dir(VstrVfs *vfs, const char *dir_path, int32_t priori
 /** Mount a `.vpak` indexed archive (O(log N) lookup, optional LZ4 + CRC-32 verification). */
 VstrResult vstr_vfs_mount_vpak(VstrVfs *vfs, const char *vpak_path, int32_t priority);
 
+/** Enable or disable runtime CRC-32 verification on VPAK reads (default: false for trusted local VPAKs). */
+void       vstr_vfs_set_verify_crc(VstrVfs *vfs, bool enable);
+bool       vstr_vfs_get_verify_crc(const VstrVfs *vfs);
+
 /** Check existence, inspect metadata, or read an entire virtual file (transparently LZ4-decompresses). */
 bool       vstr_vfs_exists(const VstrVfs *vfs, const char *virtual_path);
 VstrResult vstr_vfs_stat(const VstrVfs *vfs, const char *virtual_path, VstrVfsStat *out_stat);

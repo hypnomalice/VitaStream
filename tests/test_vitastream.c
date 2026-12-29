@@ -35,16 +35,29 @@ static void *crc_worker(void *arg) {
 }
 
 int main(void) {
-    /* 0. Concurrent CRC-32 check vector ("123456789" -> 0xCBF43926) */
+    /* 0. Concurrent Slicing-by-4 CRC-32 check vector ("123456789" -> 0xCBF43926 + long buffers) */
     {
         pthread_t th[4];
         uint32_t res[4] = {0};
         for (int i = 0; i < 4; ++i) assert(pthread_create(&th[i], NULL, crc_worker, &res[i]) == 0);
         for (int i = 0; i < 4; ++i) pthread_join(th[i], NULL);
         for (int i = 0; i < 4; ++i) assert(res[i] == 0xCBF43926u);
+
+        /* Verify Slicing-by-4 against reference byte-wise CRC across lengths 0..67 */
+        uint8_t cbuf[68];
+        for (size_t i = 0; i < sizeof(cbuf); ++i) cbuf[i] = (uint8_t)(i * 131u + 7u);
+        for (size_t n = 0; n <= sizeof(cbuf); ++n) {
+            uint32_t ref = 0xFFFFFFFFu;
+            for (size_t i = 0; i < n; ++i) {
+                ref ^= cbuf[i];
+                for (int b = 0; b < 8; ++b) ref = (ref >> 1) ^ (0xEDB88320u & (0u - (ref & 1u)));
+            }
+            ref = ~ref;
+            assert(vstr_crc32(cbuf, n) == ref);
+        }
     }
 
-    /* 1. LZ4 compress/decompress roundtrips (repetitive + RLE + incompressible + malformed rejection) */
+    /* 1. LZ4 compress/decompress roundtrips (repetitive + RLE + overlap offsets 2/3/5 + wild-copy) */
     uint8_t src1[4096];
     for (size_t i = 0; i < sizeof(src1); i++) src1[i] = (uint8_t)((i / 17u) ^ (i % 7u));
     uint8_t cmp1[5000], dec1[4096];
@@ -52,6 +65,18 @@ int main(void) {
     assert(csz1 > 0u && csz1 < sizeof(src1));
     assert(vstr_lz4_decompress(cmp1, csz1, dec1, sizeof(dec1)) == sizeof(src1));
     assert(memcmp(src1, dec1, sizeof(src1)) == 0);
+
+    /* Overlapping patterns with periods 2, 3, 5, 7 (exercises fast overlap expansion) */
+    const size_t periods[4] = { 2u, 3u, 5u, 7u };
+    for (size_t pi = 0; pi < 4u; ++pi) {
+        uint8_t pat[1024];
+        size_t per = periods[pi];
+        for (size_t i = 0; i < sizeof(pat); ++i) pat[i] = (uint8_t)('A' + (i % per));
+        size_t csz_p = vstr_lz4_compress(pat, sizeof(pat), cmp1, sizeof(cmp1));
+        assert(csz_p > 0u && csz_p < 128u);
+        assert(vstr_lz4_decompress(cmp1, csz_p, dec1, sizeof(pat)) == sizeof(pat));
+        assert(memcmp(pat, dec1, sizeof(pat)) == 0);
+    }
 
     /* RLE overlapping match (all identical bytes, exercises offset==1 memset fast path) */
     uint8_t rle[2048];
@@ -111,10 +136,19 @@ int main(void) {
     assert(s1 == strlen(mod_txt) && memcmp(d1, mod_txt, s1) == 0);
     free(d1);
 
-    /* Verify LZ4-compressed + CRC-32 verified VPAK entry reads cleanly */
+    /* Verify LZ4-compressed VPAK entry reads cleanly (default verify_crc=false & opt-in true) */
+    assert(!vstr_vfs_get_verify_crc(vfs));
     VstrVfsStat st;
     assert(vstr_vfs_stat(vfs, "/LEVELS/EGG.BIN", &st) == VSTR_OK);
     assert(st.compressed_lz4 && st.size == sizeof(src1) && st.stored_size < st.size);
+    vstr_vfs_set_verify_crc(vfs, true);
+    assert(vstr_vfs_get_verify_crc(vfs));
+    void *d_crc = NULL;
+    size_t s_crc = 0u;
+    assert(vstr_vfs_read_all(vfs, "/LEVELS/EGG.BIN", &d_crc, &s_crc) == VSTR_OK);
+    assert(s_crc == sizeof(src1) && memcmp(d_crc, src1, sizeof(src1)) == 0);
+    free(d_crc);
+    vstr_vfs_set_verify_crc(vfs, false);
 
     /* 3. Priority Async Worker + callback ordering + cancel safety */
     VstrAsync *as = vstr_async_create(vfs, 0u);

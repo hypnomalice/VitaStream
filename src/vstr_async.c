@@ -12,6 +12,7 @@
 #include <string.h>
 
 #if defined(__vita__) && !defined(VITASTREAM_HOST_ONLY)
+#include <psp2/kernel/cpu.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 static uint64_t vstr_now_usec(void) { return sceKernelGetProcessTimeWide(); }
@@ -46,6 +47,9 @@ struct VstrAsync {
     bool            stop;
     bool            worker_sleeping;
     VstrAsyncStats  stats;
+    /* Growable worker-owned scratch buffer reused across compressed VPAK reads */
+    uint8_t        *scratch_buf;
+    size_t          scratch_cap;
 #if defined(__vita__) && !defined(VITASTREAM_HOST_ONLY)
     SceUID               tid;
     SceUID               wake_sema;
@@ -98,7 +102,8 @@ static void vstr_worker_body(VstrAsync *as) {
         uint64_t t0 = vstr_now_usec();
         void *buf = NULL;
         size_t sz = 0u;
-        VstrResult res = vstr_vfs_read_all(as->vfs, req->path, &buf, &sz);
+        VstrResult res = vstr_vfs_read_all_scratch(as->vfs, req->path, &buf, &sz,
+                                                   &as->scratch_buf, &as->scratch_cap);
         uint64_t dt = vstr_now_usec() - t0;
 
         vstr_mtx_lock(&as->mtx);
@@ -178,8 +183,9 @@ VstrAsync *vstr_async_create(VstrVfs *vfs, uint32_t worker_stack_bytes) {
         return NULL;
     }
     int stack = (int)(worker_stack_bytes ? worker_stack_bytes : 65536u);
-    /* Pin background I/O to Core 2 (0x40000) to avoid contending with Core 0 game/render */
-    as->tid = sceKernelCreateThread("vstr_async", vstr_vita_trampoline, 0x10000100, stack, 0, 0x40000, NULL);
+    /* Pin async LZ4 decompression worker to Core 1 to relieve Core 2 (audio/I/O) */
+    as->tid = sceKernelCreateThread("vstr_async", vstr_vita_trampoline, 0x10000100, stack, 0,
+                                    SCE_KERNEL_CPU_MASK_USER_1, NULL);
     if (as->tid < 0) {
         sceKernelDeleteLwCond(&as->done_cond);
         sceKernelDeleteSema(as->wake_sema);
@@ -241,6 +247,7 @@ void vstr_async_destroy(VstrAsync *as) {
     pthread_cond_destroy(&as->wake_cond);
 #endif
     vstr_mtx_destroy(&as->mtx);
+    free(as->scratch_buf);
     free(as);
 }
 

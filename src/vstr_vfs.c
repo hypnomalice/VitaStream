@@ -53,7 +53,18 @@ struct VstrVfs {
     uint32_t  mount_count;
     uint32_t  mount_cap;
     VstrMtx   io_mtx;
+    volatile int verify_crc;
 };
+
+void vstr_vfs_set_verify_crc(VstrVfs *vfs, bool enable) {
+    if (!vfs) return;
+    __atomic_store_n(&vfs->verify_crc, enable ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+bool vstr_vfs_get_verify_crc(const VstrVfs *vfs) {
+    if (!vfs) return false;
+    return __atomic_load_n(&vfs->verify_crc, __ATOMIC_ACQUIRE) != 0;
+}
 
 static uint32_t rd_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -373,14 +384,16 @@ bool vstr_vfs_exists(const VstrVfs *vfs, const char *virtual_path) {
     return vstr_vfs_stat(vfs, virtual_path, NULL) == VSTR_OK;
 }
 
-VstrResult vstr_vfs_read_all(const VstrVfs *vfs, const char *virtual_path,
-                             void **out_data, size_t *out_size) {
+VstrResult vstr_vfs_read_all_scratch(const VstrVfs *vfs, const char *virtual_path,
+                                     void **out_data, size_t *out_size,
+                                     uint8_t **scratch_buf, size_t *scratch_cap) {
     if (!vfs || !virtual_path || !out_data || !out_size) return VSTR_ERR_INVALID_ARG;
     *out_data = NULL;
     *out_size = 0u;
 
     uint64_t h = vstr_hash_path(virtual_path);
     VstrVfs *mut_vfs = (VstrVfs *)vfs;
+    bool check_crc = (__atomic_load_n(&vfs->verify_crc, __ATOMIC_ACQUIRE) != 0);
 
     vstr_mtx_lock(&mut_vfs->io_mtx);
     for (uint32_t i = 0; i < vfs->mount_count; i++) {
@@ -390,19 +403,57 @@ VstrResult vstr_vfs_read_all(const VstrVfs *vfs, const char *virtual_path,
             if (!e) continue;
 
             VpakDiskEntry meta = *e;
-            uint8_t *stored = (uint8_t *)malloc(meta.stored_size ? meta.stored_size : 1u);
-            if (!stored) {
-                vstr_mtx_unlock(&mut_vfs->io_mtx);
-                return VSTR_ERR_NO_MEM;
+            bool is_lz4 = ((meta.flags & VSTR_VPAK_FLAG_LZ4) != 0u);
+            size_t need_stored = meta.stored_size ? meta.stored_size : 1u;
+
+            /* Copy VPAK entry metadata + fd under io_mtx, then run sceIoPread lock-free on Vita */
+#if defined(__vita__) && !defined(VITASTREAM_HOST_ONLY)
+            SceUID vpak_fd = m->vpak_fd;
+            vstr_mtx_unlock(&mut_vfs->io_mtx);
+
+            uint8_t *stored = NULL;
+            bool used_scratch = false;
+            if (is_lz4 && scratch_buf && scratch_cap) {
+                if (*scratch_cap < need_stored) {
+                    uint8_t *nb = (uint8_t *)realloc(*scratch_buf, need_stored);
+                    if (!nb) return VSTR_ERR_NO_MEM;
+                    *scratch_buf = nb;
+                    *scratch_cap = need_stored;
+                }
+                stored = *scratch_buf;
+                used_scratch = true;
+            } else {
+                stored = (uint8_t *)malloc(need_stored);
+                if (!stored) return VSTR_ERR_NO_MEM;
+            }
+
+            bool io_ok = (vpak_fd >= 0) &&
+                         (meta.stored_size == 0u ||
+                          vfs_vita_pread_all(vpak_fd, stored, meta.stored_size, meta.data_off));
+#else
+            uint8_t *stored = NULL;
+            bool used_scratch = false;
+            if (is_lz4 && scratch_buf && scratch_cap) {
+                if (*scratch_cap < need_stored) {
+                    uint8_t *nb = (uint8_t *)realloc(*scratch_buf, need_stored);
+                    if (!nb) {
+                        vstr_mtx_unlock(&mut_vfs->io_mtx);
+                        return VSTR_ERR_NO_MEM;
+                    }
+                    *scratch_buf = nb;
+                    *scratch_cap = need_stored;
+                }
+                stored = *scratch_buf;
+                used_scratch = true;
+            } else {
+                stored = (uint8_t *)malloc(need_stored);
+                if (!stored) {
+                    vstr_mtx_unlock(&mut_vfs->io_mtx);
+                    return VSTR_ERR_NO_MEM;
+                }
             }
 
             bool io_ok = false;
-#if defined(__vita__) && !defined(VITASTREAM_HOST_ONLY)
-            if (m->vpak_fd >= 0) {
-                io_ok = (meta.stored_size == 0u ||
-                         vfs_vita_pread_all(m->vpak_fd, stored, meta.stored_size, meta.data_off));
-            }
-#else
             FILE *fp = m->vpak_fp;
             bool opened_temp = false;
             if (!fp) {
@@ -414,30 +465,30 @@ VstrResult vstr_vfs_read_all(const VstrVfs *vfs, const char *virtual_path,
                          fread(stored, 1, meta.stored_size, fp) == meta.stored_size);
             }
             if (opened_temp) fclose(fp);
-#endif
             vstr_mtx_unlock(&mut_vfs->io_mtx);
+#endif
 
             if (!io_ok) {
-                free(stored);
+                if (!used_scratch) free(stored);
                 return VSTR_ERR_IO;
             }
 
             uint8_t *final_buf = stored;
-            if (meta.flags & VSTR_VPAK_FLAG_LZ4) {
+            if (is_lz4) {
                 final_buf = (uint8_t *)malloc(meta.raw_size ? meta.raw_size : 1u);
                 if (!final_buf) {
-                    free(stored);
+                    if (!used_scratch) free(stored);
                     return VSTR_ERR_NO_MEM;
                 }
                 size_t dec = vstr_lz4_decompress(stored, meta.stored_size, final_buf, meta.raw_size);
-                free(stored);
+                if (!used_scratch) free(stored);
                 if (dec != meta.raw_size) {
                     free(final_buf);
                     return VSTR_ERR_CORRUPT;
                 }
             }
 
-            if (vstr_crc32(final_buf, meta.raw_size) != meta.crc32) {
+            if (check_crc && vstr_crc32(final_buf, meta.raw_size) != meta.crc32) {
                 free(final_buf);
                 return VSTR_ERR_CORRUPT;
             }
@@ -511,6 +562,11 @@ VstrResult vstr_vfs_read_all(const VstrVfs *vfs, const char *virtual_path,
     }
     vstr_mtx_unlock(&mut_vfs->io_mtx);
     return VSTR_ERR_NOT_FOUND;
+}
+
+VstrResult vstr_vfs_read_all(const VstrVfs *vfs, const char *virtual_path,
+                             void **out_data, size_t *out_size) {
+    return vstr_vfs_read_all_scratch(vfs, virtual_path, out_data, out_size, NULL, NULL);
 }
 
 typedef struct BuildEntry {
