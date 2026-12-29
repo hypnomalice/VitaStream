@@ -66,14 +66,29 @@ struct VstrAsync {
     VstrAsyncStats stats;
 #if defined(__vita__) && !defined(VITASTREAM_HOST_ONLY)
     SceUID         tid;
+    SceUID         wake_sema;
 #else
     pthread_t      tid;
+    pthread_cond_t wake_cond;
 #endif
 };
 
 static void vstr_worker_body(VstrAsync *as) {
-    while (!as->stop) {
+    for (;;) {
         vstr_mtx_lock(&as->mtx);
+        while (!as->head && !as->stop) {
+#if defined(__vita__) && !defined(VITASTREAM_HOST_ONLY)
+            vstr_mtx_unlock(&as->mtx);
+            sceKernelWaitSema(as->wake_sema, 1, NULL);
+            vstr_mtx_lock(&as->mtx);
+#else
+            pthread_cond_wait(&as->wake_cond, &as->mtx);
+#endif
+        }
+        if (as->stop && !as->head) {
+            vstr_mtx_unlock(&as->mtx);
+            break;
+        }
         VstrAsyncReq *req = as->head;
         if (req) {
             as->head = req->next;
@@ -85,10 +100,7 @@ static void vstr_worker_body(VstrAsync *as) {
         }
         vstr_mtx_unlock(&as->mtx);
 
-        if (!req) {
-            vstr_sleep_us(1000u);
-            continue;
-        }
+        if (!req) continue;
 
         if (req->state == VSTR_REQ_CANCELED) {
             vstr_mtx_lock(&as->mtx);
@@ -148,9 +160,17 @@ VstrAsync *vstr_async_create(VstrVfs *vfs, uint32_t worker_stack_bytes) {
     }
 
 #if defined(__vita__) && !defined(VITASTREAM_HOST_ONLY)
+    as->wake_sema = sceKernelCreateSema("vstr_wake", 0, 0, 1024, NULL);
+    if (as->wake_sema < 0) {
+        vstr_mtx_destroy(&as->mtx);
+        free(as);
+        return NULL;
+    }
     int stack = (int)(worker_stack_bytes ? worker_stack_bytes : 65536u);
-    as->tid = sceKernelCreateThread("vstr_async", vstr_vita_trampoline, 0x10000100, stack, 0, 0, NULL);
+    /* Pin background I/O to Core 2 (0x40000) to avoid contending with Core 0 game/render */
+    as->tid = sceKernelCreateThread("vstr_async", vstr_vita_trampoline, 0x10000100, stack, 0, 0x40000, NULL);
     if (as->tid < 0) {
+        sceKernelDeleteSema(as->wake_sema);
         vstr_mtx_destroy(&as->mtx);
         free(as);
         return NULL;
@@ -158,13 +178,16 @@ VstrAsync *vstr_async_create(VstrVfs *vfs, uint32_t worker_stack_bytes) {
     VstrAsync *self = as;
     if (sceKernelStartThread(as->tid, sizeof(self), &self) < 0) {
         sceKernelDeleteThread(as->tid);
+        sceKernelDeleteSema(as->wake_sema);
         vstr_mtx_destroy(&as->mtx);
         free(as);
         return NULL;
     }
 #else
     (void)worker_stack_bytes;
+    pthread_cond_init(&as->wake_cond, NULL);
     if (pthread_create(&as->tid, NULL, vstr_host_trampoline, as) != 0) {
+        pthread_cond_destroy(&as->wake_cond);
         vstr_mtx_destroy(&as->mtx);
         free(as);
         return NULL;
@@ -175,12 +198,19 @@ VstrAsync *vstr_async_create(VstrVfs *vfs, uint32_t worker_stack_bytes) {
 
 void vstr_async_destroy(VstrAsync *as) {
     if (!as) return;
+    vstr_mtx_lock(&as->mtx);
     as->stop = true;
 #if defined(__vita__) && !defined(VITASTREAM_HOST_ONLY)
+    vstr_mtx_unlock(&as->mtx);
+    sceKernelSignalSema(as->wake_sema, 1);
     sceKernelWaitThreadEnd(as->tid, NULL, NULL);
     sceKernelDeleteThread(as->tid);
+    sceKernelDeleteSema(as->wake_sema);
 #else
+    pthread_cond_signal(&as->wake_cond);
+    vstr_mtx_unlock(&as->mtx);
     pthread_join(as->tid, NULL);
+    pthread_cond_destroy(&as->wake_cond);
 #endif
     vstr_mtx_destroy(&as->mtx);
     free(as);
@@ -207,7 +237,13 @@ VstrAsyncReq *vstr_async_read(VstrAsync *as, const char *virtual_path,
     req->next = *pp;
     *pp = req;
     as->stats.queued_now++;
+#if defined(__vita__) && !defined(VITASTREAM_HOST_ONLY)
     vstr_mtx_unlock(&as->mtx);
+    sceKernelSignalSema(as->wake_sema, 1);
+#else
+    pthread_cond_signal(&as->wake_cond);
+    vstr_mtx_unlock(&as->mtx);
+#endif
     return req;
 }
 

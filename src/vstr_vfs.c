@@ -4,6 +4,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__vita__) && !defined(VITASTREAM_HOST_ONLY)
+#include <psp2/kernel/threadmgr.h>
+typedef SceKernelLwMutexWork VfsIoMtx;
+static void vfs_io_mtx_init(VfsIoMtx *m)    { sceKernelCreateLwMutex(m, "vstr_vfs", 0, 0, NULL); }
+static void vfs_io_mtx_destroy(VfsIoMtx *m) { sceKernelDeleteLwMutex(m); }
+static void vfs_io_mtx_lock(VfsIoMtx *m)    { sceKernelLockLwMutex(m, 1, NULL); }
+static void vfs_io_mtx_unlock(VfsIoMtx *m)  { sceKernelUnlockLwMutex(m, 1); }
+#else
+#include <pthread.h>
+typedef pthread_mutex_t VfsIoMtx;
+static void vfs_io_mtx_init(VfsIoMtx *m)    { pthread_mutex_init(m, NULL); }
+static void vfs_io_mtx_destroy(VfsIoMtx *m) { pthread_mutex_destroy(m); }
+static void vfs_io_mtx_lock(VfsIoMtx *m)    { pthread_mutex_lock(m); }
+static void vfs_io_mtx_unlock(VfsIoMtx *m)  { pthread_mutex_unlock(m); }
+#endif
+
 typedef struct VpakDiskEntry {
     uint64_t hash;
     uint64_t data_off;
@@ -22,6 +38,7 @@ typedef struct VfsMount {
     MountKind      kind;
     int32_t        priority;
     char           path[384];
+    FILE          *vpak_fp;
     VpakDiskEntry *entries;
     uint32_t       entry_count;
 } VfsMount;
@@ -30,6 +47,7 @@ struct VstrVfs {
     VfsMount *mounts;
     uint32_t  mount_count;
     uint32_t  mount_cap;
+    VfsIoMtx  io_mtx;
 };
 
 static uint32_t rd_le32(const uint8_t *p) {
@@ -69,15 +87,19 @@ static int cmp_entries_hash(const void *a, const void *b) {
 }
 
 VstrVfs *vstr_vfs_create(void) {
-    return (VstrVfs *)calloc(1, sizeof(VstrVfs));
+    VstrVfs *vfs = (VstrVfs *)calloc(1, sizeof(VstrVfs));
+    if (vfs) vfs_io_mtx_init(&vfs->io_mtx);
+    return vfs;
 }
 
 void vstr_vfs_destroy(VstrVfs *vfs) {
     if (!vfs) return;
     for (uint32_t i = 0; i < vfs->mount_count; i++) {
+        if (vfs->mounts[i].vpak_fp) fclose(vfs->mounts[i].vpak_fp);
         free(vfs->mounts[i].entries);
     }
     free(vfs->mounts);
+    vfs_io_mtx_destroy(&vfs->io_mtx);
     free(vfs);
 }
 
@@ -146,8 +168,7 @@ VstrResult vstr_vfs_mount_vpak(VstrVfs *vfs, const char *vpak_path, int32_t prio
         ents[i].crc32       = rd_le32(rec + 24);
         ents[i].flags       = rd_le32(rec + 28);
     }
-    fclose(fp);
-
+    setvbuf(fp, NULL, _IOFBF, 32768);
     qsort(ents, count, sizeof(VpakDiskEntry), cmp_entries_hash);
 
     VfsMount m;
@@ -155,10 +176,14 @@ VstrResult vstr_vfs_mount_vpak(VstrVfs *vfs, const char *vpak_path, int32_t prio
     m.kind = MOUNT_VPAK;
     m.priority = priority;
     snprintf(m.path, sizeof(m.path), "%s", vpak_path);
+    m.vpak_fp = fp;
     m.entries = ents;
     m.entry_count = count;
     VstrResult res = vfs_add_mount(vfs, &m);
-    if (res != VSTR_OK) free(ents);
+    if (res != VSTR_OK) {
+        fclose(fp);
+        free(ents);
+    }
     return res;
 }
 
@@ -238,23 +263,29 @@ VstrResult vstr_vfs_read_all(const VstrVfs *vfs, const char *virtual_path,
             const VpakDiskEntry *e = vpak_find(m, h);
             if (!e) continue;
 
-            FILE *fp = fopen(m->path, "rb");
-            if (!fp) return VSTR_ERR_IO;
-            if (fseek(fp, (long)e->data_off, SEEK_SET) != 0) {
-                fclose(fp);
-                return VSTR_ERR_IO;
-            }
             uint8_t *stored = (uint8_t *)malloc(e->stored_size ? e->stored_size : 1u);
-            if (!stored) {
-                fclose(fp);
-                return VSTR_ERR_NO_MEM;
+            if (!stored) return VSTR_ERR_NO_MEM;
+
+            VstrVfs *mut_vfs = (VstrVfs *)vfs;
+            vfs_io_mtx_lock(&mut_vfs->io_mtx);
+            FILE *fp = m->vpak_fp;
+            bool opened_temp = false;
+            if (!fp) {
+                fp = fopen(m->path, "rb");
+                opened_temp = (fp != NULL);
             }
-            if (e->stored_size > 0u && fread(stored, 1, e->stored_size, fp) != e->stored_size) {
+            bool io_ok = false;
+            if (fp && fseek(fp, (long)e->data_off, SEEK_SET) == 0) {
+                io_ok = (e->stored_size == 0u ||
+                         fread(stored, 1, e->stored_size, fp) == e->stored_size);
+            }
+            if (opened_temp) fclose(fp);
+            vfs_io_mtx_unlock(&mut_vfs->io_mtx);
+
+            if (!io_ok) {
                 free(stored);
-                fclose(fp);
                 return VSTR_ERR_IO;
             }
-            fclose(fp);
 
             uint8_t *final_buf = stored;
             if (e->flags & VSTR_VPAK_FLAG_LZ4) {
