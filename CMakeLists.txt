@@ -39,6 +39,7 @@ target_compile_options(VitaStream PRIVATE
 
 target_link_libraries(VitaStream PUBLIC
     SceKernelThreadMgr_stub
+    SceLibKernel_stub
     SceSysmem_stub
     SceIofilemgr_stub
     m

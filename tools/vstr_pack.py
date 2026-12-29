@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: MIT
 """Pack a directory of assets into a VitaStream .vpak indexed archive (FNV-1a sorted table + CRC-32)."""
 import argparse
+import re
 import struct
+import sys
 import zlib
 from pathlib import Path
 
@@ -10,7 +12,7 @@ VPAK_MAGIC = 0x4B415056  # 'VPAK'
 
 
 def fnv1a_64(path_str: str) -> int:
-    norm = path_str.replace("\\", "/").lstrip("/").lower()
+    norm = re.sub(r"/+", "/", path_str.replace("\\", "/")).lstrip("/").lower()
     h = 0xCBF29CE484222325
     for b in norm.encode("utf-8"):
         h ^= b
@@ -27,11 +29,17 @@ def main() -> int:
     root = Path(args.input_dir)
     files = sorted(p for p in root.rglob("*") if p.is_file())
     entries = []
+    seen_hashes = {}
     for p in files:
         rel = p.relative_to(root).as_posix()
+        h = fnv1a_64(rel)
+        if h in seen_hashes:
+            print(f"ERROR: duplicate VFS path hash 0x{h:016x}: {rel!r} vs {seen_hashes[h]!r}", file=sys.stderr)
+            return 1
+        seen_hashes[h] = rel
         raw = p.read_bytes()
         crc = zlib.crc32(raw) & 0xFFFFFFFF
-        entries.append((fnv1a_64(rel), rel, raw, crc))
+        entries.append((h, rel, raw, crc))
 
     entries.sort(key=lambda e: e[0])
     # Header: magic(4), version(4), count(4), reserved(4) = 16 bytes
